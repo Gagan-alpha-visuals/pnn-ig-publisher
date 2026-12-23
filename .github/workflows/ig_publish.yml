@@ -1,14 +1,17 @@
 name: PNN Instagram Reel Publish
 
 on:
+  schedule:
+    - cron: "30 2 * * *" # Daily 8:00 AM IST (02:30 UTC)
   workflow_dispatch:
     inputs:
       file_id:
-        description: "Google Drive File ID (MP4 or .chunks.json)"
-        required: true
+        description: "Optional Drive File ID (leave blank for auto-find today's teaser)"
+        required: false
+        default: ""
         type: string
       caption:
-        description: "Instagram Reel caption"
+        description: "Optional IG caption (leave blank for auto-caption from manifest)"
         required: false
         default: ""
         type: string
