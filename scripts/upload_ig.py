@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """
-PNN Standalone Instagram Reels Publisher (GitHub Pages temp host).
-- Downloads single MP4 OR chunked manifest (.chunks.json, pnn_chunked_video_v1.0)
-  from Google Drive using drive.readonly token.
-- Temporarily hosts the raw MP4 on GitHub Pages (gh-pages branch) with HTTP 200
-  direct video/mp4 verification (no redirects).
-- Creates IG Reel container via video_url, polls until FINISHED, publishes,
-  and deletes the temporary MP4 from gh-pages.
+PNN Standalone Instagram Reels Publisher (Auto-Cron + Manual Dispatch).
+- Automatically finds today's IST teaser (.mp4 or .mp4.chunks.json) in Google Drive
+  (01_Ready_To_Upload OR 02_Scheduled_Done) when DRIVE_FILE_ID is blank.
+- Automatically builds a clean Punjabi caption from pnn_<YYYY-MM-DD>.manifest.json
+  when IG_CAPTION is blank.
+- Stages raw MP4 temporarily on GitHub Pages (gh-pages), verifies HTTP 200 video/mp4,
+  publishes via Meta Graph API v27.0, and deletes the temporary MP4 immediately.
 """
 
 import hashlib
@@ -14,12 +14,16 @@ import json
 import os
 import shutil
 import subprocess
-import sys
 import tempfile
 import time
+from datetime import datetime, timedelta, timezone
 import requests
 
 GRAPH_VERSION = "v27.0"
+DRIVE_FOLDERS = [
+    "1afQh6Wjw0H4RmQCIbqJ0jPgaIxV3g-Cw",  # 01_Ready_To_Upload
+    "1EnIbeUCjBJKJFGYj1Nlh4QhCk1AbfIwD",  # 02_Scheduled_Done
+]
 
 
 def raise_for_meta(resp: requests.Response, step: str) -> None:
@@ -45,6 +49,24 @@ def get_google_access_token() -> str:
     return token
 
 
+def find_drive_file_by_name(name: str, google_token: str) -> str | None:
+    headers = {"Authorization": f"Bearer {google_token}"}
+    for folder_id in DRIVE_FOLDERS:
+        q = f"name = '{name}' and '{folder_id}' in parents and trashed = false"
+        r = requests.get(
+            "https://www.googleapis.com/drive/v3/files",
+            headers=headers,
+            params={"q": q, "fields": "files(id,name)", "supportsAllDrives": "true", "includeItemsFromAllDrives": "true"},
+            timeout=30,
+        )
+        r.raise_for_status()
+        files = r.json().get("files", [])
+        if files:
+            print(f"[Drive] Found {name} -> {files[0]['id']}")
+            return files[0]["id"]
+    return None
+
+
 def download_drive_file(file_id: str, out_path: str, google_token: str) -> str:
     url = f"https://www.googleapis.com/drive/v3/files/{file_id}?alt=media&supportsAllDrives=true"
     headers = {"Authorization": f"Bearer {google_token}"}
@@ -55,6 +77,33 @@ def download_drive_file(file_id: str, out_path: str, google_token: str) -> str:
                 if chunk:
                     f.write(chunk)
     return out_path
+
+
+def build_auto_caption(today_str: str, google_token: str, tmpdir: str) -> str:
+    manifest_name = f"pnn_{today_str}.manifest.json"
+    manifest_id = find_drive_file_by_name(manifest_name, google_token)
+    headline = ""
+    if manifest_id:
+        try:
+            mpath = os.path.join(tmpdir, manifest_name)
+            download_drive_file(manifest_id, mpath, google_token)
+            mdata = json.loads(open(mpath, encoding="utf-8").read())
+            headline = (
+                mdata.get("lead_headline")
+                or mdata.get("headline")
+                or mdata.get("title")
+                or ""
+            ).strip()
+        except Exception as e:
+            print(f"[Caption] Manifest read skipped: {e}")
+
+    lead = f"{headline}\n\n" if headline else f"ਪੰਜਾਬ ਦੀਆਂ {today_str} ਦੀਆਂ ਸਭ ਤੋਂ ਵੱਡੀਆਂ ਤੇ ਤਾਜ਼ਾ ਖ਼ਬਰਾਂ! 🔥\n\n"
+    return (
+        f"{lead}"
+        "ਰੋਜ਼ਾਨਾ ਸਵੇਰੇ ਸਿਰਫ਼ 5 ਮਿੰਟਾਂ 'ਚ ਪੰਜਾਬ ਦੀਆਂ ਸਾਰੀਆਂ ਵੱਡੀਆਂ ਖ਼ਬਰਾਂ ਵੇਖਣ ਲਈ "
+        "ਪੂਰੀ ਵੀਡੀਓ PNN YouTube / Facebook 'ਤੇ ਵੇਖੋ — ਹੁਣੇ Follow, Like ਤੇ Comment ਕਰੋ!\n\n"
+        "#PunjabNews #PNNPunjabNews #PunjabiReels #PunjabPolitics #BreakingNews"
+    )
 
 
 def sha256_file(path: str) -> str:
@@ -128,7 +177,6 @@ def setup_gh_pages_repo(work_dir: str, repo_slug: str, gh_token: str) -> str:
     else:
         git_run(["git", "checkout", "--orphan", "gh-pages"], work_dir)
 
-    # Ensure privacy.html & index.html exist for Google Cloud Console Verification
     privacy_path = os.path.join(work_dir, "privacy.html")
     if not os.path.exists(privacy_path):
         with open(privacy_path, "w", encoding="utf-8") as f:
@@ -212,13 +260,16 @@ def publish_ig_reel(video_url: str, caption: str, ig_user_id: str, token: str) -
 
 
 def main() -> None:
-    file_id = os.environ["DRIVE_FILE_ID"].strip()
+    file_id = os.environ.get("DRIVE_FILE_ID", "").strip()
     caption = os.environ.get("IG_CAPTION", "").strip()
     repo_slug = os.environ["GITHUB_REPOSITORY"].strip()
     gh_token = os.environ["GITHUB_TOKEN"].strip()
     ig_user_id = os.environ["IG_USER_ID"].strip()
     meta_token = os.environ["META_ACCESS_TOKEN"].strip()
     run_id = os.environ.get("GITHUB_RUN_ID", str(int(time.time())))
+
+    ist_now = datetime.now(timezone.utc) + timedelta(hours=5, minutes=30)
+    today_str = ist_now.strftime("%Y-%m-%d")
 
     owner, repo = repo_slug.split("/", 1)
     reel_filename = f"reel_{run_id}.mp4"
@@ -229,6 +280,21 @@ def main() -> None:
         pages_dir = os.path.join(tmpdir, "pages")
 
         google_token = get_google_access_token()
+
+        if not file_id:
+            for candidate in (
+                f"pnn_{today_str}_TEASER_85s_9x16.mp4",
+                f"pnn_{today_str}_TEASER_85s_9x16.mp4.chunks.json",
+            ):
+                file_id = find_drive_file_by_name(candidate, google_token) or ""
+                if file_id:
+                    break
+            if not file_id:
+                raise RuntimeError(f"No teaser MP4 or chunks manifest found in Drive for {today_str}.")
+
+        if not caption:
+            caption = build_auto_caption(today_str, google_token, tmpdir)
+
         download_video_smart(file_id, local_mp4, google_token)
 
         setup_gh_pages_repo(pages_dir, repo_slug, gh_token)
@@ -243,7 +309,6 @@ def main() -> None:
             print("=== IG PUBLISH SUCCESS ===")
             print(json.dumps(result, indent=2))
         finally:
-            # Always delete temporary MP4 from gh-pages so repo stays clean
             target = os.path.join(pages_dir, reel_filename)
             if os.path.exists(target):
                 os.remove(target)
